@@ -8,7 +8,6 @@ import json
 import mimetypes
 import os
 import re
-import unicodedata
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -22,19 +21,21 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 SOURCE_DIR = Path("private")
 GUESTS_FILE = SOURCE_DIR / "guests.csv"
 WEDDING_HTML = SOURCE_DIR / "wedding.html"
-
 OUTPUT_FILE = Path("encrypted-site.json")
 
 PBKDF2_ITERATIONS = 600_000
 SALT_SIZE = 16
 NONCE_SIZE = 12
 
-GUEST_PAGE_PREFIX = "wedding-guest-"
-GUEST_PAGE_SUFFIX = ".html"
+# These are the only two guest-facing HTML documents generated.
+GUEST_PAGES = {
+    "standard": "wedding-standard.html",
+    "rehearsal": "wedding-rehearsal.html",
+}
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Encryption helpers
 # ---------------------------------------------------------------------------
 
 def base64_encode(data: bytes) -> str:
@@ -62,46 +63,15 @@ def get_mime_type(path: Path) -> str:
     return mime_type or "application/octet-stream"
 
 
-def normalize_tag(tag: str) -> str:
-    return tag.strip().lower()
-
-
-def parse_tags(value: str) -> set[str]:
-    if not value:
-        return set()
-
-    # Accept either commas or semicolons between tags.
-    return {
-        normalize_tag(tag)
-        for tag in re.split(r"[,;]", value)
-        if normalize_tag(tag)
-    }
-
-
-def make_slug(name: str) -> str:
-    """
-    Produce a predictable filename from a guest name.
-
-    The same normalization will be used by the browser login code.
-    """
-    normalized = unicodedata.normalize("NFKD", name)
-    normalized = normalized.encode("ascii", "ignore").decode("ascii")
-    normalized = normalized.lower().strip()
-    normalized = re.sub(r"[^a-z0-9]+", "-", normalized)
-    return normalized.strip("-")
-
-
 def encrypt_into(
     encrypted_files: dict,
     relative_path: str,
     data: bytes,
     key: bytes,
     mime_type: str,
-):
+) -> None:
     print(f"Encrypting {relative_path}...")
-
     nonce, ciphertext = encrypt_file(data, key)
-
     encrypted_files[relative_path] = {
         "mime": mime_type,
         "nonce": base64_encode(nonce),
@@ -113,69 +83,41 @@ def encrypt_into(
 # Guest CSV
 # ---------------------------------------------------------------------------
 
-def load_guests():
+def parse_tags(value: str) -> set[str]:
+    if not value:
+        return set()
+    return {
+        tag.strip().lower()
+        for tag in re.split(r"[,;]", value)
+        if tag.strip()
+    }
+
+
+def load_guests() -> list[dict]:
     if not GUESTS_FILE.exists():
-        raise SystemExit(
-            f"ERROR: Guest CSV does not exist: {GUESTS_FILE}"
-        )
+        raise SystemExit(f"ERROR: Guest CSV does not exist: {GUESTS_FILE}")
 
     guests = []
     seen_names = set()
-    seen_slugs = set()
 
-    with GUESTS_FILE.open(
-        "r",
-        encoding="utf-8-sig",
-        newline="",
-    ) as file:
+    with GUESTS_FILE.open("r", encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
-
-        if not reader.fieldnames or not {
-            "name", "tags"
-        }.issubset(reader.fieldnames):
-            raise SystemExit(
-                "ERROR: guests.csv must have columns named "
-                "'name' and 'tags'."
-            )
+        if not reader.fieldnames or not {"name", "tags"}.issubset(reader.fieldnames):
+            raise SystemExit("ERROR: guests.csv must have columns named 'name' and 'tags'.")
 
         for row_number, row in enumerate(reader, start=2):
             name = (row.get("name") or "").strip()
             tags = parse_tags(row.get("tags") or "")
 
             if not name:
-                raise SystemExit(
-                    f"ERROR: Missing guest name on CSV row {row_number}."
-                )
+                raise SystemExit(f"ERROR: Missing guest name on CSV row {row_number}.")
 
             name_key = name.casefold()
-
             if name_key in seen_names:
-                raise SystemExit(
-                    f"ERROR: Duplicate guest name: {name}"
-                )
-
-            slug = make_slug(name)
-
-            if not slug:
-                raise SystemExit(
-                    f"ERROR: Guest name cannot be converted into a "
-                    f"usable filename: {name}"
-                )
-
-            if slug in seen_slugs:
-                raise SystemExit(
-                    f"ERROR: Guest names produce the same filename: "
-                    f"{name}. Please make the names distinct."
-                )
+                raise SystemExit(f"ERROR: Duplicate guest name: {name}")
 
             seen_names.add(name_key)
-            seen_slugs.add(slug)
-
-            guests.append({
-                "name": name,
-                "tags": tags,
-                "slug": slug,
-            })
+            guests.append({"name": name, "tags": tags})
 
     if not guests:
         raise SystemExit("ERROR: No guests found in guests.csv.")
@@ -184,54 +126,36 @@ def load_guests():
 
 
 # ---------------------------------------------------------------------------
-# Personalized HTML
+# Build the two shared HTML variants
 # ---------------------------------------------------------------------------
 
-def generate_guest_html(
-    original_html: str,
-    guest_tags: set[str],
-    guest_name: str,
-) -> bytes:
+def generate_guest_html(original_html: str, is_rehearsal: bool) -> bytes:
     soup = BeautifulSoup(original_html, "html.parser")
+    guest_tags = {"rehearsal"} if is_rehearsal else set()
 
-    # Find all elements that have guest visibility rules.
-    for element in list(
-        soup.find_all(attrs={
-            "data-guests": True
-        })
-    ) + list(
-        soup.find_all(attrs={
-            "data-exclude-guests": True
-        })
-    ):
+    # Keep/remove elements according to the binary rehearsal distinction.
+    # data-guests="rehearsal" appears only in the rehearsal version.
+    # data-exclude-guests="rehearsal" appears only in the standard version.
+    tagged_elements = list(soup.find_all(attrs={"data-guests": True}))
+    tagged_elements += list(soup.find_all(attrs={"data-exclude-guests": True}))
 
-        allowed_tags = parse_tags(
-            element.get("data-guests", "")
-        )
+    for element in tagged_elements:
+        allowed_tags = parse_tags(element.get("data-guests", ""))
+        excluded_tags = parse_tags(element.get("data-exclude-guests", ""))
 
-        excluded_tags = parse_tags(
-            element.get("data-exclude-guests", "")
-        )
-
-        # data-guests means at least one matching tag is required.
         if allowed_tags and not (allowed_tags & guest_tags):
             element.decompose()
             continue
 
-        # data-exclude-guests means any matching tag hides the element.
         if excluded_tags & guest_tags:
             element.decompose()
             continue
 
-        # Remove the processing attributes from the final HTML.
         element.attrs.pop("data-guests", None)
         element.attrs.pop("data-exclude-guests", None)
 
-    print(
-        f"  Generated page for {guest_name} "
-        f"({', '.join(sorted(guest_tags)) or 'no special tags'})"
-    )
-
+    version_name = "rehearsal" if is_rehearsal else "standard"
+    print(f"  Generated {version_name} page.")
     return str(soup).encode("utf-8")
 
 
@@ -239,90 +163,46 @@ def generate_guest_html(
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
-    if not SOURCE_DIR.exists() or not SOURCE_DIR.is_dir():
-        raise SystemExit(
-            f"ERROR: Source directory does not exist: {SOURCE_DIR}"
-        )
-
-    if not WEDDING_HTML.exists():
-        raise SystemExit(
-            f"ERROR: Wedding HTML does not exist: {WEDDING_HTML}"
-        )
-
-    # -----------------------------------------------------------------------
-    # Load guests
-    # -----------------------------------------------------------------------
+def main() -> None:
+    if not SOURCE_DIR.is_dir():
+        raise SystemExit(f"ERROR: Source directory does not exist: {SOURCE_DIR}")
+    if not WEDDING_HTML.is_file():
+        raise SystemExit(f"ERROR: Wedding HTML does not exist: {WEDDING_HTML}")
 
     guests = load_guests()
-
-    print(f"Found {len(guests)} guest(s).")
-
-    # -----------------------------------------------------------------------
-    # Get shared website password
-    # -----------------------------------------------------------------------
+    rehearsal_count = sum("rehearsal" in guest["tags"] for guest in guests)
+    print(f"Found {len(guests)} guest(s): {rehearsal_count} rehearsal invite(s).")
 
     password = getpass.getpass("Website password: ")
     confirmation = getpass.getpass("Confirm website password: ")
-
     if not password:
         raise SystemExit("ERROR: Password cannot be empty.")
-
     if password != confirmation:
         raise SystemExit("ERROR: Passwords do not match.")
 
-    # -----------------------------------------------------------------------
-    # Derive encryption key
-    # -----------------------------------------------------------------------
-
-    print()
-    print("Generating encryption key...")
-
+    print("\nGenerating encryption key...")
     salt = os.urandom(SALT_SIZE)
     key = derive_key(password, salt)
-
     encrypted_files = {}
 
-    # -----------------------------------------------------------------------
-    # Generate and encrypt personalized wedding pages
-    # -----------------------------------------------------------------------
-
     original_html = WEDDING_HTML.read_text(encoding="utf-8")
-
-    print()
-    print("Generating personalized wedding pages...")
-
-    for guest in guests:
-        guest_html = generate_guest_html(
+    print("\nGenerating the two shared wedding pages...")
+    for page_type, filename in GUEST_PAGES.items():
+        page_html = generate_guest_html(
             original_html,
-            guest["tags"],
-            guest["name"],
+            is_rehearsal=(page_type == "rehearsal"),
         )
-
-        output_path = (
-            f"{GUEST_PAGE_PREFIX}"
-            f"{guest['slug']}"
-            f"{GUEST_PAGE_SUFFIX}"
-        )
-
         encrypt_into(
             encrypted_files,
-            output_path,
-            guest_html,
+            filename,
+            page_html,
             key,
             "text/html",
         )
 
-    # -----------------------------------------------------------------------
-    # Encrypt all other private files
-    # -----------------------------------------------------------------------
-
-    print()
-    print("Encrypting shared website files...")
-
+    print("\nEncrypting the guest list and shared website files...")
     files = sorted(
-        path
-        for path in SOURCE_DIR.rglob("*")
+        path for path in SOURCE_DIR.rglob("*")
         if path.is_file()
         and path != WEDDING_HTML
         and ".git" not in path.relative_to(SOURCE_DIR).parts
@@ -331,8 +211,6 @@ def main():
 
     for path in files:
         relative_path = path.relative_to(SOURCE_DIR).as_posix()
-
-        # The guest CSV is encrypted like every other shared file.
         encrypt_into(
             encrypted_files,
             relative_path,
@@ -341,43 +219,29 @@ def main():
             get_mime_type(path),
         )
 
-    # -----------------------------------------------------------------------
-    # Build encrypted site
-    # -----------------------------------------------------------------------
-
     site = {
-        "version": 3,
+        "version": 4,
         "kdf": "PBKDF2-SHA256",
         "iterations": PBKDF2_ITERATIONS,
         "salt": base64_encode(salt),
-        "guest_page_prefix": GUEST_PAGE_PREFIX,
-        "guest_page_suffix": GUEST_PAGE_SUFFIX,
+        "guest_pages": GUEST_PAGES,
         "files": encrypted_files,
     }
 
-    # -----------------------------------------------------------------------
-    # Write output
-    # -----------------------------------------------------------------------
-
-    print()
-    print(f"Writing {OUTPUT_FILE}...")
-
+    print(f"\nWriting {OUTPUT_FILE}...")
+    # Compact JSON avoids unnecessary whitespace in the deployed manifest.
     OUTPUT_FILE.write_text(
-        json.dumps(site, indent=2),
+        json.dumps(site, separators=(",", ":")),
         encoding="utf-8",
     )
 
-    print()
-    print("Done!")
-    print()
+    print("\nDone!")
     print(f"Encrypted site: {OUTPUT_FILE}")
     print(f"Guests: {len(guests)}")
     print(f"Encrypted files: {len(encrypted_files)}")
-    print()
-    print("Generated one personalized HTML page per guest.")
+    print("Generated exactly two shared HTML pages (standard and rehearsal).")
     print("The original private files were not modified.")
-    print("The plaintext files should NOT be committed.")
-    print()
+    print("Keep plaintext files and guests.csv out of the public repository.")
 
 
 if __name__ == "__main__":

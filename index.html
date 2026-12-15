@@ -300,31 +300,30 @@
 
             const headers = rows.shift().map(value => value.trim().toLowerCase());
             const nameIndex = headers.indexOf("name");
-            if (nameIndex < 0) {
-                throw new Error('The guest CSV must have a "name" column.');
+            const tagsIndex = headers.indexOf("tags");
+            if (nameIndex < 0 || tagsIndex < 0) {
+                throw new Error('The guest CSV must have "name" and "tags" columns.');
             }
 
             return rows
                 .filter(values => values.some(value => value.trim() !== ""))
                 .map(values => ({
-                    name: (values[nameIndex] || "").trim()
+                    name: (values[nameIndex] || "").trim(),
+                    tags: (values[tagsIndex] || "").trim()
                 }))
                 .filter(guest => guest.name);
         }
 
-        function normalizeGuestName(name) {
-            return name.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+        function parseTags(value) {
+            return new Set(
+                (value || "").split(/[,;]/)
+                    .map(tag => tag.trim().toLowerCase())
+                    .filter(Boolean)
+            );
         }
 
-        // Keep this in sync with make_slug() in encrypt.py.
-        function makeSlug(name) {
-            return name.normalize("NFKD")
-                .replace(/[\u0300-\u036f]/g, "")
-                .replace(/[^\x00-\x7F]/g, "")
-                .toLowerCase()
-                .trim()
-                .replace(/[^a-z0-9]+/g, "-")
-                .replace(/^-+|-+$/g, "");
+        function normalizeGuestName(name) {
+            return name.trim().replace(/\s+/g, " ").toLocaleLowerCase();
         }
 
         function isExternalOrSpecialUrl(value) {
@@ -416,14 +415,10 @@
             const blobUrls = new Map();
             const cssFiles = [];
 
+            const guestPagePaths = new Set(Object.values(siteManifest.guest_pages));
+
             for (const path of Object.keys(siteManifest.files)) {
-                if (path === "guests.csv") continue;
-                if (
-                    path.startsWith(siteManifest.guest_page_prefix) &&
-                    path.endsWith(siteManifest.guest_page_suffix)
-                ) {
-                    continue;
-                }
+                if (path === "guests.csv" || guestPagePaths.has(path)) continue;
 
                 const entry = siteManifest.files[path];
                 const mime = entry.mime || entry.mime_type || "application/octet-stream";
@@ -456,13 +451,14 @@
 
             const manifest = await response.json();
             if (
-                manifest.version !== 3 ||
+                manifest.version !== 4 ||
                 manifest.kdf !== "PBKDF2-SHA256" ||
                 !manifest.files ||
-                !manifest.guest_page_prefix ||
-                !manifest.guest_page_suffix
+                !manifest.guest_pages ||
+                !manifest.guest_pages.standard ||
+                !manifest.guest_pages.rehearsal
             ) {
-                throw new Error("The encrypted-site.json format is not the expected version 3 format.");
+                throw new Error("The encrypted-site.json format is not the expected version 4 format.");
             }
             return manifest;
         }
@@ -510,13 +506,12 @@
                     return;
                 }
 
-                const slug = makeSlug(guest.name);
-                if (!slug) {
-                    throw new Error("The guest name does not produce a valid page filename.");
-                }
-
-                const pagePath =
-                    siteManifest.guest_page_prefix + slug + siteManifest.guest_page_suffix;
+                // The guest list determines which of the two shared page versions to show.
+                // Only the "rehearsal" tag changes the selected version.
+                const guestTags = parseTags(guest.tags);
+                const pagePath = siteManifest.guest_pages[
+                    guestTags.has("rehearsal") ? "rehearsal" : "standard"
+                ];
 
                 const [pageBuffer, blobUrls] = await Promise.all([
                     decryptEntry(pagePath, cryptoKey),
